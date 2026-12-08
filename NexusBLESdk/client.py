@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections import deque
 from typing import Any
 
 from .models import DiscoveredDevice, SensorConnection, StreamFrame
@@ -14,6 +15,9 @@ class GatewayClient:
         self.client_name = client_name
         self.verbose = verbose
         self.buf = bytearray()
+        self._receive_spans = deque()
+        self._receive_buffered_bytes = 0
+        self._receive_read_id = 0
         self.cached_json: list[dict[str, Any]] = []
         self.cached_stream_frames: list[StreamFrame] = []
         self.disconnected_addresses: set[str] = set()
@@ -27,6 +31,7 @@ class GatewayClient:
         self.stream_partial_frame_waits: int = 0
         self._partial_block_kind: str | None = None
         self._partial_block_len: int = -1
+        self.connection_params: dict[str, dict[str, Any]] = {}
         self.phase = "idle"
 
     def request_id(self, prefix: str) -> str:
@@ -53,6 +58,7 @@ class GatewayClient:
         request_id = self.request_id("reset")
         self.send({"type": "reset_session", "request_id": request_id})
         self.wait_for_request(request_id, "reset_session_complete", timeout_s)
+        self.connection_params.clear()
 
     def scan(
         self,
@@ -638,8 +644,9 @@ class GatewayClient:
                 return item
 
             chunk = self.ser.read(256)
+            received_ns = time.monotonic_ns()
             if chunk:
-                self.buf.extend(chunk)
+                self._append_received_bytes(chunk, received_ns)
 
         raise TimeoutError("Timed out waiting for gateway item")
 
@@ -652,7 +659,7 @@ class GatewayClient:
                     return None
 
                 line = self.buf[:newline_index].decode("utf-8", errors="replace").strip()
-                del self.buf[: newline_index + 1]
+                self._consume_received_bytes(newline_index + 1)
                 self._clear_partial_block()
                 if not line:
                     continue
@@ -686,7 +693,11 @@ class GatewayClient:
                     self._drop_and_resync(1)
                     continue
 
-                del self.buf[:total_len]
+                reception = self._consume_received_bytes(total_len)
+                batch_index = None
+                if reception is not None:
+                    batch_index = reception["frames_completed"]
+                    reception["frames_completed"] += 1
                 self._clear_partial_block()
                 return (
                     "stream_frame",
@@ -694,6 +705,10 @@ class GatewayClient:
                         sensor_id=sensor_id,
                         gateway_timestamp_us=gateway_timestamp_us,
                         payload=payload,
+                        node_receive_monotonic_ns=reception["time_ns"] if reception else None,
+                        receive_read_id=reception["read_id"] if reception else None,
+                        receive_read_size=reception["size"] if reception else None,
+                        receive_batch_index=batch_index,
                     ),
                 )
 
@@ -713,13 +728,60 @@ class GatewayClient:
 
         return None
 
+    def _sync_receive_spans(self):
+        # Direct buffer injection is supported by existing parser users/tests.
+        # Such bytes have unknown reception time; never invent a decode-time one.
+        untracked = len(self.buf) - self._receive_buffered_bytes
+        if untracked > 0:
+            self._receive_spans.append([untracked, None])
+            self._receive_buffered_bytes += untracked
+
+    def _append_received_bytes(self, chunk: bytes, received_ns: int):
+        self._sync_receive_spans()
+        self._receive_read_id += 1
+        self._receive_spans.append([len(chunk), {
+            "time_ns": received_ns, "read_id": self._receive_read_id,
+            "size": len(chunk), "frames_completed": 0,
+        }])
+        self._receive_buffered_bytes += len(chunk)
+        self.buf.extend(chunk)
+
+    def _consume_received_bytes(self, count: int):
+        """Return provenance of the last consumed byte (a frame's checksum).
+
+        Read spans survive partial frames, interleaved JSON and resynchronisation.
+        A frame completed by an earlier read retains that read's timestamp even
+        if another complete frame is decoded much later from the buffer.
+        """
+        self._sync_receive_spans()
+        remaining = count
+        reception = None
+        while remaining:
+            span = self._receive_spans[0]
+            taken = min(remaining, span[0])
+            reception = span[1]
+            remaining -= taken
+            span[0] -= taken
+            if not span[0]:
+                self._receive_spans.popleft()
+        self._receive_buffered_bytes -= count
+        del self.buf[:count]
+        return reception
+
+    # getter to return the connection parameters for a given address, if available
+    def get_connection_params(self, address: str) -> dict[str, Any] | None:
+        params = self.connection_params.get(self._normalize_address(address))
+        return dict(params) if params is not None else None
+
     def _observe_json(self, msg: dict[str, Any]):
+        #print("RX JSON:", msg, flush=True)
         msg_type = msg.get("type")
 
         if msg_type == "sensor_disconnected":
             address = msg.get("address")
             if address:
                 self.disconnected_addresses.add(self._normalize_address(address))
+                self.connection_params.pop(self._normalize_address(address), None)
             self._log(
                 "SENSOR DISCONNECTED: "
                 f"{msg.get('address')} phase={self.phase} request_id={msg.get('request_id')} "
@@ -744,14 +806,32 @@ class GatewayClient:
                 normalized["address"] = address
                 self.gateway_ble_rx_stats[address] = normalized
 
+        # capature both messages that provide connection paramters.
+        if msg_type in ("conn_param_initial", "conn_param_updated"):
+            address = self._normalize_address(str(msg.get("address", "")))
+            if address:
+                normalized = dict(msg)
+                normalized["address"] = address
+                self.connection_params[address] = normalized
+            return
+
     def _drop_and_resync(self, drop_len: int):
         if drop_len <= 0:
             self._clear_partial_block()
             return
 
+        discarded = bytes(self.buf[:drop_len])
+        print(
+            f"RX DISCARD: phase={self.phase} "
+            f"count={drop_len} "
+            f"hex={discarded.hex()} "
+            f"repr={discarded!r}",
+            flush=True,
+        )
+
         self.stream_resync_drop_bytes += drop_len
         self.stream_resync_events += 1
-        del self.buf[:drop_len]
+        self._consume_received_bytes(drop_len)
         self._clear_partial_block()
 
     def _record_partial_block(self, kind: str):
